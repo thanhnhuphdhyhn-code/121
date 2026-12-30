@@ -1,0 +1,97 @@
+name: render-voi
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: {description: 'So khung moi may (toi da 20 may)', default: '45', type: string}
+      frames: {description: 'Doan khung a:b (trong = ca phim 0:891)', default: '', type: string}
+permissions: {contents: read, actions: write}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: {matrix: '${{ steps.p.outputs.matrix }}', range: '${{ steps.p.outputs.range }}'}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        env: {CHUNK: '${{ inputs.chunk_frames }}', FR: '${{ inputs.frames }}'}
+        run: |
+          set -euo pipefail
+          test -f project.zip || { echo "::error::Khong thay project.zip o thu muc goc cua repo"; exit 1; }
+          unzip -q -o project.zip -d work
+          for f in render.py audio.py requirements.txt assets/voice.mp3 assets/voice_env.json assets/plan.json engine/core.py engine/world.py engine/cast.py engine/film.py engine/post.py engine/setup.py kit/scripts/kit.py kit/scripts/poses.json kit/motions/walk-relaxed.json; do
+            test -s "work/$f" || { echo "::error::project.zip thieu $f"; exit 1; }
+          done
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          a, b = (int(x) for x in (os.environ['FR'] or '0:891').split(':')); a = max(0, a); b = min(891, b); assert a < b
+          c = max(int(os.environ['CHUNK'] or 45), -(-(b - a) // 20), 1)
+          print('matrix=' + json.dumps([{'i': f'{n:02d}', 'a': s, 'b': min(b, s + c)} for n, s in enumerate(range(a, b, c))]))
+          print(f'range={a}:{b}')
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: {c: '${{ fromJSON(needs.plan.outputs.matrix) }}'}
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o project.zip -d work
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - name: Cai Blender (bpy) va thu vien
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libgl1 libegl1 libsm6 libice6 libxi6 libxrender1 libxfixes3 libxxf86vm1 libxkbcommon0 libgomp1 >/dev/null
+          pip install -q -r work/requirements.txt
+      - name: Ve khung ${{ matrix.c.a }} den ${{ matrix.c.b }}
+        env: {A: '${{ matrix.c.a }}', B: '${{ matrix.c.b }}'}
+        run: |
+          set -uo pipefail
+          M=$(( (A + B) / 2 )); T=$(( $(nproc) / 2 )); [ "$T" -ge 1 ] || T=1
+          python work/render.py --out png --frames "$A:$M" --threads "$T" > log1.txt 2>&1 & P1=$!
+          sleep 25
+          python work/render.py --out png --frames "$M:$B" --threads "$T" > log2.txt 2>&1 & P2=$!
+          R1=0; R2=0; wait "$P1" || R1=$?; wait "$P2" || R2=$?
+          for f in log1.txt log2.txt; do echo "== $f"; grep -v -i -E "deprecat|use_nodes|Saved" "$f" | tail -25; done
+          if [ "$R1" -ne 0 ] || [ "$R2" -ne 0 ]; then echo "::error::Blender loi (ma $R1 / $R2), xem log o tren"; exit 1; fi
+          N=$(ls png/*.png | wc -l); [ "$N" -eq $(( B - A )) ] || { echo "::error::Thieu khung: co $N, can $(( B - A ))"; exit 1; }
+      - name: Dong goi doan
+        env: {A: '${{ matrix.c.a }}', I: '${{ matrix.c.i }}'}
+        run: ffmpeg -v error -y -framerate 30 -start_number "$A" -i png/%05d.png -c:v libx264 -preset medium -crf 10 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -vf "scale=out_color_matrix=bt709:out_range=tv" "part_$I.mp4"
+      - uses: actions/upload-artifact@v4
+        with: {name: 'doan_${{ matrix.c.i }}', path: 'part_${{ matrix.c.i }}.mp4', retention-days: 1, if-no-files-found: error}
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o project.zip -d work
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.13'}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null && pip install -q numpy scipy
+      - uses: actions/download-artifact@v4
+        with: {pattern: 'doan_*', path: parts, merge-multiple: true}
+      - name: Ghep, long giong doc va tieng dong
+        env: {RANGE: '${{ needs.plan.outputs.range }}'}
+        run: |
+          set -euo pipefail
+          A=${RANGE%%:*}; B=${RANGE##*:}
+          for f in $(ls parts/part_*.mp4 | sort); do echo "file '$f'"; done > list.txt; cat list.txt
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy joined.mp4
+          N=$(ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets -of csv=p=0 joined.mp4 | tr -d ',')
+          [ "$N" -eq $(( B - A )) ] || { echo "::error::Sau khi ghep co $N khung, can $(( B - A ))"; exit 1; }
+          python work/audio.py mix.wav
+          SS=$(python -c "print($A/30)"); D=$(python -c "print(($B-$A)/30)")
+          ffmpeg -v error -y -i joined.mp4 -ss "$SS" -t "$D" -i mix.wav -map 0:v -map 1:a -c:v libx264 -preset slow -crf 17 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart voi_30s_1080p.mp4
+          F=$(ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets,width,height,r_frame_rate -of csv=p=0 voi_30s_1080p.mp4); echo "Phim cuoi: $F"; ls -la voi_30s_1080p.mp4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: voi_30s_1080p, path: voi_30s_1080p.mp4, if-no-files-found: warn}
+      - name: Don cac doan tam
+        continue-on-error: true
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name|startswith("doan_")) | .id' | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
